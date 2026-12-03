@@ -62,6 +62,18 @@ preallocates independent KV states and queues requests when all slots are busy.
 Choose context and slot count together: a context that fits once may not fit
 four times. Idle slots can be cached before reuse; active requests are not evicted.
 
+Set `DS4_SERVER_SERIAL_REQUESTS=1` with `--batched-session 2` to keep two
+resident KV states and run one request at a time. The next request waits for
+the previous worker to finish updating its checkpoint. On a prefix miss, a
+Claude Code session UUID helps select its previous slot. Protocol continuation
+bindings and matching prefixes take priority.
+
+Polling `GET /server/status` returns the process ID (`pid`), occupied slots
+(`active_slots`), requests waiting in the server queue (`queued_requests`),
+and the shutdown flag (`stopping`). Counts are sampled together. A slot stays
+occupied through checkpoint refresh, including after a client disconnects.
+Requests still waiting at a proxy are counted by that proxy.
+
 Where the model supports it, the slots share one prefill workspace instead of
 each keeping its own, so an extra slot costs only its caches. That matters most
 for Qwen3.8 Flash Next, whose transients are sized by the prefill chunk rather

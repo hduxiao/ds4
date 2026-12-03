@@ -564,26 +564,54 @@ double ds4_kvstore_entry_eviction_score(
     return score;
 }
 
-void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+void ds4_kvstore_pin_prefix(ds4_kvstore *kc, ds4_kvstore_pin *pin,
+                            const char *prompt, int model_id, int quant_bits, int ctx_size) {
+    int i = ds4_kvstore_find_text_prefix(kc, prompt, model_id, quant_bits, ctx_size);
+    if (i < 0) return;
+    memcpy(pin->sha, kc->entry[i].sha, sizeof(pin->sha));
+    pin->next = kc->pins;
+    kc->pins = pin;
+}
+
+void ds4_kvstore_unpin(ds4_kvstore *kc, ds4_kvstore_pin *pin) {
+    for (ds4_kvstore_pin **p = &kc->pins; *p; p = &(*p)->next) {
+        if (*p == pin) {
+            *p = pin->next;
+            break;
+        }
+    }
+}
+
+static bool kv_cache_pinned(const ds4_kvstore *kc, const char *sha) {
+    for (const ds4_kvstore_pin *p = kc->pins; p; p = p->next)
+        if (!strcmp(p->sha, sha)) return true;
+    return false;
+}
+
+bool ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                        uint64_t extra_bytes,
                        const ds4_kvstore_eviction_context *incoming) {
-    if (!kc->enabled || kc->budget_bytes == 0) return;
-    if (extra_bytes > kc->budget_bytes) return;
+    if (!kc->enabled || kc->budget_bytes == 0) return true;
+    if (extra_bytes > kc->budget_bytes) return false;
     kv_cache_refresh(kc);
     const uint64_t now = (uint64_t)time(NULL);
     uint64_t total = 0;
-    for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
+    uint64_t pinned = 0;
+    for (int i = 0; i < kc->len; i++) {
+        total += kc->entry[i].file_size;
+        if (kv_cache_pinned(kc, kc->entry[i].sha)) pinned += kc->entry[i].file_size;
+    }
     const uint64_t target = kc->budget_bytes - extra_bytes;
+    if (pinned > target) return false;
     while (total > target && kc->len > 0) {
-        int victim = 0;
-        double victim_score =
-            ds4_kvstore_entry_eviction_score(&kc->entry[0], live, now,
-                                             incoming);
-        for (int i = 1; i < kc->len; i++) {
+        int victim = -1;
+        double victim_score = 0;
+        for (int i = 0; i < kc->len; i++) {
+            if (kv_cache_pinned(kc, kc->entry[i].sha)) continue;
             double score =
                 ds4_kvstore_entry_eviction_score(&kc->entry[i], live, now,
                                                  incoming);
-            if (score < victim_score ||
+            if (victim < 0 || score < victim_score ||
                 (score == victim_score &&
                  kc->entry[i].last_used < kc->entry[victim].last_used))
             {
@@ -591,6 +619,7 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                 victim_score = score;
             }
         }
+        if (victim < 0) return false;
         ds4_kvstore_entry e = kc->entry[victim];
         if (unlink(e.path) == 0) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -603,13 +632,14 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
             if (total >= e.file_size) total -= e.file_size;
             else total = 0;
         } else {
-            total = 0;
+            return false;
         }
         ds4_kvstore_entry_free(&e);
         memmove(kc->entry + victim, kc->entry + victim + 1,
                 (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
         kc->len--;
     }
+    return total <= target;
 }
 
 bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
@@ -1000,6 +1030,12 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     char *path = ds4_kvstore_path_for_sha(kc, sha);
     const uint8_t reason_code = ds4_kvstore_reason_code(reason);
 
+    if (kv_cache_pinned(kc, sha)) {
+        free(text);
+        free(path);
+        ds4_tokens_free(&store_tokens);
+        return false;
+    }
     if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
                                      model_id,
                                      quant_bits, ds4_session_ctx(session))) {
@@ -1055,7 +1091,16 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         .ctx_size = (uint32_t)ds4_session_ctx(session),
         .reject_different_quant = kc->reject_different_quant,
     };
-    ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
+    if (!ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming)) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache skipped tokens=%d reason=%s: cannot free space within budget",
+                kv_log_name(kc), store_tokens.len, reason);
+        ds4_session_payload_file_free(&staged);
+        free(text);
+        free(path);
+        ds4_tokens_free(&store_tokens);
+        return false;
+    }
 
     kv_buf tmpb = {0};
     kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());

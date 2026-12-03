@@ -64,7 +64,15 @@ typedef struct {
     int boundary_align_tokens;
 } ds4_kvstore_options;
 
+/* A caller holds a pin across saving the outgoing state and loading the
+ * incoming one. Directory refreshes rebuild entry[], so pin by digest. */
+typedef struct ds4_kvstore_pin {
+    char sha[41];
+    struct ds4_kvstore_pin *next;
+} ds4_kvstore_pin;
+
 typedef struct {
+    ds4_kvstore_pin *pins;
     bool enabled;
     char *dir;
     uint64_t budget_bytes;
@@ -153,7 +161,10 @@ double ds4_kvstore_entry_eviction_score(const ds4_kvstore_entry *e,
                                         const ds4_tokens *live,
                                         uint64_t now,
                                         const ds4_kvstore_eviction_context *incoming);
-void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+void ds4_kvstore_pin_prefix(ds4_kvstore *kc, ds4_kvstore_pin *pin,
+                            const char *prompt, int model_id, int quant_bits, int ctx_size);
+void ds4_kvstore_unpin(ds4_kvstore *kc, ds4_kvstore_pin *pin);
+bool ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                        uint64_t extra_bytes,
                        const ds4_kvstore_eviction_context *incoming);
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,

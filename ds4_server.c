@@ -824,6 +824,7 @@ typedef struct {
     bool stream;
     bool stream_include_usage;
     bool ignore_eos;
+    char session_hint[37];
     int cache_read_tokens;
     int cache_write_tokens;
     ds4_think_mode think_mode;
@@ -4313,6 +4314,29 @@ bad:
     return false;
 }
 
+/* Claude Code encodes its session UUID inside metadata.user_id. Treat it
+ * only as a slot preference; protocol bindings and prefix checks still apply. */
+static void anthropic_session_hint(const char *metadata, char hint[37]) {
+    json_args outer = {0}, inner = {0};
+    hint[0] = 0;
+    if (!json_args_parse(metadata, &outer)) goto done;
+    int user = json_args_find_unused(&outer, "user_id");
+    if (user < 0 || !outer.v[user].is_string ||
+        !json_args_parse(outer.v[user].value, &inner)) goto done;
+    int session = json_args_find_unused(&inner, "session_id");
+    if (session < 0 || !inner.v[session].is_string) goto done;
+    const char *id = inner.v[session].value;
+    if (strlen(id) != 36) goto done;
+    for (int i = 0; i < 36; i++) {
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? id[i] != '-' : !isxdigit((unsigned char)id[i])) goto done;
+    }
+    for (int i = 0; i <= 36; i++) hint[i] = (char)tolower((unsigned char)id[i]);
+done:
+    json_args_free(&inner);
+    json_args_free(&outer);
+}
+
 static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, int def_tokens,
                                     int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_CHAT, def_tokens);
@@ -4348,6 +4372,14 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 goto bad;
             }
             got_messages = true;
+        } else if (!strcmp(key, "metadata")) {
+            const char *start = p;
+            if (!json_skip_value(&p)) {
+                free(key);
+                goto bad;
+            }
+            /* Oversize/unrecognized metadata remains valid API input. */
+            if (p - start <= 4096) anthropic_session_hint(start, r->session_hint);
         } else if (!strcmp(key, "system")) {
             char *tmp = NULL;
             if (!parse_anthropic_system(&p, &tmp)) {
@@ -10044,6 +10076,7 @@ struct server_slot {
     size_t live_text_len;
     int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
 
+    char session_hint[37];
     job *assigned;
     job *running;
     bool busy;
@@ -10165,6 +10198,7 @@ struct server {
     int slot_count;
     int ctx_size;
     bool batched_mode;
+    bool serial_requests;
     pthread_t *slot_threads;
     pthread_t decode_thread;
     int default_tokens;
@@ -11374,8 +11408,11 @@ static void kv_cache_restore_suppressed_continued(kv_disk_cache *kc,
 static int kv_cache_slot_continued_target(server *s, server_slot *slot,
                                           int live_tokens) {
     if (!s || !slot) return 0;
-    kv_disk_cache view = s->kv;
-    view.continued_last_store_tokens = slot->continued_last_store_tokens;
+    kv_disk_cache view = {
+        .enabled = s->kv.enabled,
+        .opt = s->kv.opt,
+        .continued_last_store_tokens = slot->continued_last_store_tokens,
+    };
     return kv_cache_continued_store_target(&view, live_tokens);
 }
 
@@ -13622,18 +13659,30 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    "ds4-server: multimodal live kv hit images=%zu cached=%d prompt=%d identity=fingerprint-match",
                    j->req.image_count, cached, prompt_for_sync->len);
     }
+    ds4_kvstore_pin incoming_pin = {0};
     if (cached == 0) slot->continued_last_store_tokens = 0;
     if (!multimodal && s->kv.enabled && cached == 0 &&
         old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
+        pthread_mutex_lock(&s->kv_mu);
+        ds4_kvstore_pin_prefix(&s->kv, &incoming_pin, j->req.prompt_text,
+                               ds4_engine_model_id(s->engine),
+                               ds4_engine_routed_quant_bits(s->engine),
+                               ds4_session_ctx(slot->session));
+        pthread_mutex_unlock(&s->kv_mu);
         kv_cache_store_current(s, slot, "evict");
     }
     if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
                                         &disk_cache_path,
                                         &disk_cache_ext_flags);
+        if (incoming_pin.sha[0]) {
+            pthread_mutex_lock(&s->kv_mu);
+            ds4_kvstore_unpin(&s->kv, &incoming_pin);
+            pthread_mutex_unlock(&s->kv_mu);
+        }
         if (disk_cached > 0) {
             cached = disk_cached;
             cache_source = "disk-text";
@@ -13816,6 +13865,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         trace_event(s, trace_id, "cancelled after prefill");
         ds4_tokens_free(&effective_prompt);
         return;
+    }
+    if (s->serial_requests) {
+        /* Only the active worker changes affinity, after a successful sync.
+         * A rejected or queued-then-cancelled request never claims a slot. */
+        for (int i = 0; i < s->slot_count; i++)
+            if (!strcmp(s->slots[i].session_hint, j->req.session_hint))
+                s->slots[i].session_hint[0] = 0;
+        memcpy(slot->session_hint, j->req.session_hint, sizeof(slot->session_hint));
     }
     /* Once a non-live request wins, old protocol live bindings are stale. Keep
      * a binding only when this request explicitly continued from it. */
@@ -14877,6 +14934,11 @@ static void dispatch_jobs_locked(server *s) {
     if (!s || !s->batched_mode) return;
     const time_t now = time(NULL);
     for (;;) {
+        if (s->serial_requests) {
+            /* busy spans assignment, generation and checkpoint refresh. */
+            for (int i = 0; i < s->slot_count; i++)
+                if (s->slots[i].busy) return;
+        }
         job *chosen = NULL;
         job *chosen_prev = NULL;
         server_slot *chosen_slot = NULL;
@@ -14892,7 +14954,19 @@ static void dispatch_jobs_locked(server *s) {
             int best_score = INT_MIN;
             for (int i = 0; i < s->slot_count; i++) {
                 int score = job_slot_score(s, &s->slots[i], j, required, now);
-                if (score > best_score) {
+                bool prefer = score > best_score;
+                if (s->serial_requests && best && score != INT_MIN &&
+                    j->req.session_hint[0] &&
+                    ((score <= 0 && best_score <= 0) || score == best_score)) {
+                    bool own = !strcmp(s->slots[i].session_hint, j->req.session_hint);
+                    bool best_own = !strcmp(best->session_hint, j->req.session_hint);
+                    if (own != best_own) prefer = own;
+                    else if (score <= SLOT_PROTECTED_SCORE_BASE &&
+                             best_score <= SLOT_PROTECTED_SCORE_BASE &&
+                             !!s->slots[i].session_hint[0] != !!best->session_hint[0])
+                        prefer = !s->slots[i].session_hint[0];
+                }
+                if (prefer) {
                     best_score = score;
                     best = &s->slots[i];
                 }
@@ -14964,6 +15038,7 @@ static job *dequeue(server *s) {
     job *j = s->head;
     s->head = j->next;
     if (!s->head) s->tail = NULL;
+    s->slots[0].busy = true;
     pthread_mutex_unlock(&s->mu);
     j->next = NULL;
     return j;
@@ -14981,6 +15056,9 @@ static void *worker_main(void *arg) {
          * tiers read the slot's rendered-text cache and activity stamp. */
         slot_refresh_live_text(s, &s->slots[0]);
         s->slots[0].last_used = time(NULL);
+        pthread_mutex_lock(&s->mu);
+        s->slots[0].busy = false;
+        pthread_mutex_unlock(&s->mu);
     }
     return NULL;
 }
@@ -15305,6 +15383,23 @@ static void wait_for_job_or_disconnect(server *s, job *j) {
     pthread_mutex_unlock(&j->mu);
 }
 
+/* Read only scheduler-owned fields. A busy slot includes its checkpoint
+ * refresh after the response. Never hold the scheduler lock during I/O. */
+static void send_scheduler_status(server *s, int fd) {
+    int active = 0, queued = 0;
+    pthread_mutex_lock(&s->mu);
+    for (int i = 0; i < s->slot_count; i++)
+        if (s->slots[i].busy) active++;
+    for (const job *j = s->head; j; j = j->next) queued++;
+    bool stopping = s->stopping;
+    pthread_mutex_unlock(&s->mu);
+    char body[160];
+    snprintf(body, sizeof(body),
+             "{\"pid\":%ld,\"active_slots\":%d,\"queued_requests\":%d,\"stopping\":%s}",
+             (long)getpid(), active, queued, stopping ? "true" : "false");
+    http_response(fd, s->enable_cors, 200, "application/json", body);
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -15323,6 +15418,11 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/server/status")) {
+        send_scheduler_status(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
@@ -15976,6 +16076,8 @@ int main(int argc, char **argv) {
     s.ctx_size = cfg.ctx_size;
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
+    const char *serial = getenv("DS4_SERVER_SERIAL_REQUESTS");
+    s.serial_requests = s.batched_mode && serial && !strcmp(serial, "1");
     s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
                        ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
@@ -16027,6 +16129,8 @@ int main(int argc, char **argv) {
                    "ds4-server: exact DSML tool replay disabled; tool history uses canonical JSON rendering");
     }
     if (s.batched_mode) {
+        if (s.serial_requests)
+            server_log(DS4_LOG_DEFAULT, "ds4-server: serial dispatch enabled with %d resident sessions", s.slot_count);
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: batched mode enabled resident_sessions=%d prefill_quantum=%d mixed_prefill_quantum=%d decode_coalesce_us=%ld",
                    s.slot_count,
@@ -16749,6 +16853,50 @@ static void test_dispatch_routes_alien_request_to_empty_slot(void) {
     pthread_cond_destroy(&s.cv);
 }
 
+static void test_serial_dispatch_handoff(void) {
+    server s = {.batched_mode = true, .serial_requests = true, .slot_count = 2};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    pthread_cond_init(&s.cv, NULL);
+    int a[] = {1, 2, 3}, b[] = {4};
+    server_slot slots[2] = {{.id = 0}, {.id = 1}};
+    s.slots = slots;
+    slots[0].session = ds4_session_new_test_checkpoint(a, 3);
+    slots[1].session = ds4_session_new_test_checkpoint(b, 1);
+    slots[0].last_used = slots[1].last_used = time(NULL);
+    strcpy(slots[0].session_hint, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    strcpy(slots[1].session_hint, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+    job first = {0}, second = {0};
+    anthropic_session_hint("{\"user_id\":\"{\\\"session_id\\\":\\\"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA\\\"}\"}",
+                           first.req.session_hint);
+    TEST_ASSERT(!strcmp(first.req.session_hint, slots[0].session_hint));
+    anthropic_session_hint("{\"user_id\":\"anonymous\"}", second.req.session_hint);
+    TEST_ASSERT(!second.req.session_hint[0]);
+    /* Compaction loses the prefix. Keep the shorter other user's state. */
+    ds4_tokens_push(&first.req.prompt, 99);
+    ds4_tokens_push(&second.req.prompt, 4);
+    ds4_tokens_push(&second.req.prompt, 5);
+    strcpy(second.req.session_hint, slots[0].session_hint);
+    first.next = &second;
+    s.head = &first;
+    s.tail = &second;
+    dispatch_jobs_locked(&s);
+    TEST_ASSERT(slots[0].assigned == &first && s.head == &second);
+    /* Client received completion but worker is still refreshing its slot. */
+    slots[0].assigned = NULL;
+    dispatch_jobs_locked(&s);
+    TEST_ASSERT(!slots[1].busy && s.head == &second);
+    slots[0].busy = false;
+    dispatch_jobs_locked(&s);
+    /* Real prefix reuse takes precedence over a stale session hint. */
+    TEST_ASSERT(slots[1].assigned == &second && !s.head && !s.tail);
+    ds4_tokens_free(&first.req.prompt);
+    ds4_tokens_free(&second.req.prompt);
+    ds4_session_free_test_checkpoint(slots[0].session);
+    ds4_session_free_test_checkpoint(slots[1].session);
+    pthread_mutex_destroy(&s.tool_mu);
+    pthread_cond_destroy(&s.cv);
+}
+
 static void test_multimodal_prefill_resume_frontier(void) {
     TEST_ASSERT(server_multimodal_resume_frontier(160, 160, 170, true) == 160);
     TEST_ASSERT(server_multimodal_resume_frontier(160, 159, 170, true) == 0);
@@ -17115,6 +17263,49 @@ static char *read_socket_text(int fd) {
         buf_append(&b, tmp, (size_t)n);
     }
     return buf_take(&b);
+}
+
+static void test_scheduler_status_http(void) {
+    server_slot slots[2] = {{0}};
+    server s = {.slots = slots, .slot_count = 2, .batched_mode = true};
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    job waiting = {0};
+    for (int step = 0; step < 4; step++) {
+        if (step == 1) {
+            /* Workers have consumed assigned jobs but still own both slots. */
+            slots[0].busy = slots[1].busy = true;
+            s.head = s.tail = &waiting;
+        } else if (step == 2) {
+            s.batched_mode = false;
+            slots[0].busy = slots[1].busy = false;
+            s.slot_count = 1;
+            TEST_ASSERT(dequeue(&s) == &waiting);
+        } else if (step == 3) {
+            slots[0].busy = false;
+            s.stopping = true;
+        }
+        int sv[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        const char req[] = "GET /server/status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        TEST_ASSERT(write(sv[0], req, sizeof(req)-1) == (ssize_t)sizeof(req)-1);
+        client_arg *ca = xmalloc(sizeof(*ca));
+        ca->srv = &s;
+        ca->fd = sv[1];
+        client_main(ca);
+        char *reply = read_socket_text(sv[0]);
+        char expected[160];
+        snprintf(expected, sizeof(expected),
+                 "{\"pid\":%ld,\"active_slots\":%d,\"queued_requests\":%d,\"stopping\":%s}",
+                 (long)getpid(), step == 1 ? 2 : step == 2, step == 1,
+                 step == 3 ? "true" : "false");
+        TEST_ASSERT(strstr(reply, "200 OK") && strstr(reply, expected));
+        TEST_ASSERT(s.head == (step == 1 ? &waiting : NULL));
+        free(reply);
+        close(sv[0]);
+    }
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.mu);
 }
 
 static void test_context_length_error_uses_protocol_standard_shape(void) {
@@ -22133,6 +22324,35 @@ static void test_kv_cache_eviction_makes_room_before_store(void) {
     rmdir(dir);
 }
 
+static void test_kv_cache_handoff_preserves_incoming_prefix(void) {
+    char tmp[] = "/tmp/ds4-handoff-test.XXXXXX";
+    char *dir = mkdtemp(tmp);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    kv_disk_cache kc = {.enabled = true, .dir = xstrdup(dir),
+                        .opt = kv_cache_default_options()};
+    test_kv_text_stub_file(dir, "client A", KV_REASON_EVICT, 2048, 4096);
+    test_kv_text_stub_file(dir, "client B", KV_REASON_COLD, 4096, 4096);
+    const uint64_t bytes = KV_CACHE_FIXED_HEADER + 4 + 8 + 4096;
+    kc.budget_bytes = 2 * bytes;
+    ds4_kvstore_pin first = {0}, second = {0};
+    ds4_kvstore_pin_prefix(&kc, &first, "client A continues", 0, 2, 32768);
+    ds4_kvstore_pin_prefix(&kc, &second, "client B continues", 0, 2, 32768);
+    TEST_ASSERT(first.sha[0] && second.sha[0]);
+    TEST_ASSERT(!ds4_kvstore_evict(&kc, NULL, bytes, NULL));
+    TEST_ASSERT(kc.len == 2);
+    ds4_kvstore_unpin(&kc, &second);
+    TEST_ASSERT(!ds4_kvstore_evict(&kc, NULL, bytes + 1, NULL));
+    TEST_ASSERT(kc.len == 2);
+    TEST_ASSERT(ds4_kvstore_evict(&kc, NULL, bytes, NULL));
+    int hit = kv_cache_find_text_prefix(&kc, "client A continues", 2, 32768);
+    TEST_ASSERT(hit >= 0 && kc.entry[hit].tokens == 2048 && kc.len == 1);
+    ds4_kvstore_unpin(&kc, &first);
+    TEST_ASSERT(ds4_kvstore_evict(&kc, NULL, kc.budget_bytes, NULL));
+    kv_cache_close(&kc);
+    TEST_ASSERT(rmdir(dir) == 0);
+}
+
 static void test_kv_cache_eviction_ignores_oversize_incoming(void) {
     char tmpl[] = "/tmp/ds4-kv-oversize-store-evict-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23033,6 +23253,7 @@ static void ds4_server_unit_tests_run(void) {
     test_slot_probe_vision_tiers();
     test_slot_routing_staleness_tiers();
     test_dispatch_routes_alien_request_to_empty_slot();
+    test_serial_dispatch_handoff();
     test_request_defaults_use_min_p_filtering();
     test_chat_ignore_eos_contract();
     test_reasoning_effort_mapping();
@@ -23075,6 +23296,7 @@ static void ds4_server_unit_tests_run(void) {
     test_dsml_tool_args_preserve_call_order();
     test_openai_tool_args_preserve_call_order();
     test_anthropic_thinking_and_tool_args_preserve_call_order();
+    test_scheduler_status_http();
     test_context_length_error_uses_protocol_standard_shape();
     test_cors_headers_are_opt_in();
     test_cors_preflight_response_is_no_content();
@@ -23181,6 +23403,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_prefers_anchor_reason();
     test_kv_cache_eviction_makes_room_before_store();
     test_kv_cache_eviction_ignores_oversize_incoming();
+    test_kv_cache_handoff_preserves_incoming_prefix();
     test_kv_cache_eviction_prefers_superseded_continued_prefix();
     test_kv_cache_eviction_keeps_smaller_context_prefix();
     test_kv_cache_eviction_score_decays_stale_hits();
