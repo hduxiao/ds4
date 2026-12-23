@@ -10268,6 +10268,107 @@ static void server_image_cache_put(server_image_cache *cache,
 static bool id_list_contains(const stop_list *ids, const char *id);
 static void id_list_push_unique(stop_list *ids, const char *id);
 
+/* Keep one stable FILE for all trace writers. The trace mutex serializes
+ * writes and flushes, including a rotation inside a large prompt. */
+#define DS4_TRACE_BYTES (512u * 1024u * 1024u)
+
+typedef struct {
+    char *path;
+    int fd;
+    size_t size, limit;
+} trace_output;
+
+static int trace_output_close(void *cookie) {
+    trace_output *out = cookie;
+    int rc = out->fd < 0 ? 0 : close(out->fd);
+    free(out->path);
+    free(out);
+    return rc;
+}
+
+static bool trace_rotate(trace_output *out) {
+    struct stat active, named;
+    if (fstat(out->fd, &active) || lstat(out->path, &named)) return false;
+    if (active.st_dev != named.st_dev || active.st_ino != named.st_ino) {
+        errno = ESTALE;
+        return false;
+    }
+    char backup[PATH_MAX];
+    if (snprintf(backup, sizeof(backup), "%s.1", out->path) >= (int)sizeof(backup)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    if (rename(out->path, backup)) return false;
+    int next = open(out->path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (next < 0) {
+        int saved = errno;
+        // Restore the old name only if nobody else has created it.
+        if (link(backup, out->path) == 0) unlink(backup);
+        errno = saved;
+        return false;
+    }
+    close(out->fd);
+    out->fd = next;
+    out->size = 0;
+    return true;
+}
+
+#ifdef __APPLE__
+static int trace_output_write(void *cookie, const char *data, int length) {
+#else
+static ssize_t trace_output_write(void *cookie, const char *data, size_t length) {
+#endif
+    trace_output *out = cookie;
+    size_t left = length;
+    while (left && out->fd >= 0) {
+        // Keep small flushed events (in particular cancellation markers) intact.
+        if (out->size && left > out->limit - out->size && !trace_rotate(out)) goto failed;
+        size_t chunk = left > out->limit ? out->limit : left;
+        ssize_t n = write(out->fd, data, chunk);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) goto failed;
+        out->size += n;
+        data += n;
+        left -= n;
+    }
+    return length;
+
+failed:
+    server_log(DS4_LOG_WARNING, "ds4-server: trace disabled for %s: %s", out->path, strerror(errno));
+    close(out->fd);
+    out->fd = -1;
+    return length;
+}
+
+static FILE *trace_open(const char *path, size_t limit) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        FILE *fp = fdopen(fd, "w");
+        if (!fp) close(fd);
+        return fp;
+    }
+    trace_output *out = xmalloc(sizeof(*out));
+    *out = (trace_output){ .fd = fd, .path = realpath(path, NULL), .limit = limit };
+    if (!out->path) {
+        trace_output_close(out);
+        return NULL;
+    }
+#ifdef __APPLE__
+    FILE *fp = funopen(out, NULL, trace_output_write, NULL, trace_output_close);
+#else
+    cookie_io_functions_t ops = { .write = trace_output_write, .close = trace_output_close };
+    FILE *fp = fopencookie(out, "w", ops);
+#endif
+    if (!fp) trace_output_close(out);
+    return fp;
+}
+
 struct server {
     ds4_engine *engine;
     ds4_tp *tp_leader;
@@ -16235,14 +16336,13 @@ int main(int argc, char **argv) {
         }
     }
     if (cfg.trace_path) {
-        s.trace = fopen(cfg.trace_path, "w");
+        s.trace = trace_open(cfg.trace_path, DS4_TRACE_BYTES);
         if (!s.trace) {
             server_log(DS4_LOG_DEFAULT, "ds4-server: failed to open trace file %s: %s",
                        cfg.trace_path, strerror(errno));
             server_close_resources(&s);
             return 1;
         }
-        setvbuf(s.trace, NULL, _IONBF, 0);
         server_log(DS4_LOG_DEFAULT, "ds4-server: tracing session to %s", cfg.trace_path);
     }
 
@@ -23408,7 +23508,37 @@ static void test_deepseek41_live_result_order(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+static void test_trace_rotation(void) {
+    char dir[] = "/tmp/ds4-trace-test.XXXXXX";
+    if (!mkdtemp(dir)) { TEST_ASSERT(false); return; }
+    char path[128], backup[130];
+    snprintf(path, sizeof(path), "%s/trace", dir);
+    snprintf(backup, sizeof(backup), "%s.1", path);
+    FILE *fp = trace_open(path, 8);
+    TEST_ASSERT(fp != NULL);
+    if (fp) {
+        fputs("12345678", fp);
+        fflush(fp);
+        TEST_ASSERT(access(backup, F_OK) != 0);
+        fputs("abcdefghijklmnopqr", fp);
+        fclose(fp);
+        char bytes[16] = {0};
+        FILE *previous = fopen(backup, "r");
+        TEST_ASSERT(previous && fread(bytes, 1, sizeof(bytes), previous) == 8);
+        TEST_ASSERT(memcmp(bytes, "ijklmnop", 8) == 0);
+        if (previous) fclose(previous);
+        FILE *current = fopen(path, "r");
+        TEST_ASSERT(current && fread(bytes, 1, sizeof(bytes), current) == 2);
+        TEST_ASSERT(memcmp(bytes, "qr", 2) == 0);
+        if (current) fclose(current);
+    }
+    unlink(path);
+    unlink(backup);
+    rmdir(dir);
+}
+
 static void ds4_server_unit_tests_run(void) {
+    test_trace_rotation();
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
     test_deepseek41_anthropic_results();

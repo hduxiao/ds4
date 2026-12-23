@@ -160,7 +160,9 @@ part of the prefix.
 `--tool-memory-max-ids` bounds this map.
 `--disable-exact-dsml-tool-replay` disables it for diagnostic comparisons.
 Use `--trace /tmp/ds4-trace.txt` to record prompt rendering, cache decisions,
-generated text, and tool-parser events. Traces can contain sensitive content.
+generated text, and tool-parser events. DS4 truncates the active trace on startup.
+Regular files rotate at 512 MiB, keeping one previous file at the same path
+with a `.1` suffix. Traces can contain sensitive content.
 
 Cache formats are implementation details. The current header and extension
 definitions are in [ds4_kvstore.h](../ds4_kvstore.h) and
